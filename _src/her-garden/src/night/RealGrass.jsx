@@ -6,9 +6,9 @@ import { SUN, FOG } from '../world/Landscape'
 
 /** a dense, natural meadow for the stretch the camera walks through: thin curved blades growing in tufts,
  *  each with its own shade (fresh, yellow-green, blue-green, some dry straw), dark at the roots and glowing when backlit */
-export default function RealGrass({ blades = 200000, from = 0.12, to = 0.32, width = 9 }) {
+export default function RealGrass({ blades = 200000, from = 0.12, to = 0.32, width = 9, seg = 6 }) {
   const mesh = useMemo(() => {
-    const SEG = 6, pos = [], idx = []
+    const SEG = seg, pos = [], idx = []
     for (let i = 0; i <= SEG; i++) { const k = i / SEG; pos.push(-0.5, k, 0, 0.5, k, 0) }
     for (let i = 0; i < SEG; i++) idx.push(i * 2, i * 2 + 1, i * 2 + 2, i * 2 + 1, i * 2 + 3, i * 2 + 2)
     const g = new THREE.InstancedBufferGeometry()
