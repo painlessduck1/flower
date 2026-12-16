@@ -1,0 +1,683 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Happy Birthday Baby</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Great+Vibes&display=swap" rel="stylesheet">
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:Georgia,serif;-webkit-tap-highlight-color:transparent}
+canvas{display:block;position:fixed;inset:0;touch-action:none}
+a.back{position:fixed;top:max(14px,env(safe-area-inset-top));left:16px;color:#c3a7bd;text-decoration:none;font-size:15px;opacity:.8;z-index:3}
+a.back:hover{opacity:1;color:#ff8ba0}
+#hint{position:fixed;left:0;right:0;bottom:max(70px,calc(env(safe-area-inset-bottom) + 58px));text-align:center;color:#c3a7bd;font-size:14px;letter-spacing:.04em;opacity:.85;transition:opacity 1.5s;pointer-events:none;z-index:3}
+#again{position:fixed;left:50%;bottom:max(18px,env(safe-area-inset-bottom));transform:translateX(-50%);z-index:3;background:rgba(20,12,24,.55);color:#f6e9ec;border:1px solid #56304f;border-radius:999px;padding:10px 20px;font:15px Georgia,serif;letter-spacing:.03em;cursor:pointer;backdrop-filter:blur(6px)}
+#again:hover{border-color:#ff8ba0;color:#ff8ba0}
+#msg{position:fixed;inset:0;display:none;align-items:center;justify-content:center;color:#c3a7bd;text-align:center;padding:2rem;z-index:4}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"}}</script>
+</head><body>
+<a class="back" href="../">&larr; all scenes</a>
+<div id="hint">drag to orbit &middot; pinch to zoom &middot; tap to bloom</div>
+<button id="again" type="button">&#10022; write again</button>
+<div id="msg"></div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+const $ = (id) => document.getElementById(id);
+const fail = (m) => { const e = $('msg'); e.textContent = m; e.style.display = 'flex'; };
+
+let renderer;
+try { renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' }); }
+catch (e) { fail('This scene needs WebGL. Please try a recent Chrome, Safari, Firefox or Edge.'); throw e; }
+
+/* ------------------------------------------------------------------ helpers */
+const rngFn = (s) => () => { s |= 0; s = s + 0x6D2B79F5 | 0; let t = Math.imul(s ^ s >>> 15, 1 | s); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+const FOV = 45;
+const tanHalf = Math.tan(THREE.MathUtils.degToRad(FOV / 2));
+
+/* ------------------------------------------------------------------ renderer, scene, camera */
+let pixelRatio = Math.min(window.devicePixelRatio || 1, /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent) ? 1.5 : 1.75);
+renderer.setPixelRatio(pixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const camera = new THREE.PerspectiveCamera(FOV, innerWidth / innerHeight, 0.1, 200);
+
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.85, 0.65, 0.78);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true; controls.dampingFactor = 0.06;
+controls.enablePan = false;
+controls.minDistance = 3; controls.maxDistance = 34;
+controls.autoRotate = true; controls.autoRotateSpeed = 0.45;
+
+/* shared uniforms (one object each, so every material sees the same time) */
+const U = { uTime: { value: 0 }, uPulse: { value: 0 } };
+const PX = { value: 1 };    // pixels per world unit at distance 1 (for point sizes)
+const updatePx = () => { PX.value = renderer.domElement.height / (2 * tanHalf); };
+
+/* ------------------------------------------------------------------ GLSL pieces */
+const REFLECT = /* glsl */`
+vec4 reflectWorld(vec4 wp, float mirror, float t, out float fade){
+  fade = 1.0;
+  if (mirror > 0.5){
+    wp.x += (0.03 + 0.045*abs(wp.y)) * sin(wp.y*7.0 + t*2.0);       // water wobble
+    fade = 0.85 * smoothstep(-7.0, 0.0, wp.y);                     // reflection fades with depth
+  }
+  return wp;
+}`;
+
+/* ------------------------------------------------------------------ the petals */
+const STEM_H = 2.35;   // height of the flower head above the water
+
+function buildPetalGeometry() {
+  const R = rngFn(11);
+  const counts = [6, 7, 8, 9, 9, 10, 10, 10, 11], layers = counts.length, SU = 8, SV = 14;
+  const pos = [], uvs = [], lay = [], sd = [], idx = [];
+  let vb = 0, pi = 0;
+  for (let k = 0; k < layers; k++) {
+    const t = k / (layers - 1);
+    for (let j = 0; j < counts[k]; j++) {
+      const az = 2.39996323 * pi + k * 0.37 + (R() - 0.5) * 0.12; pi++;
+      const L = (0.62 + 1.25 * Math.pow(t, 0.9)) * (0.92 + R() * 0.16);
+      const W = 0.20 + 0.50 * Math.pow(t, 0.8);
+      const a0 = 0.06 + 1.0 * Math.pow(t, 1.15) + (R() - 0.5) * 0.1;
+      const bend = -0.7 + 1.4 * Math.pow(t, 1.1), curl = 0.15 + 0.9 * t;
+      const cup = 0.55 - 0.3 * t, ruf = 0.2 + 0.8 * t;
+      const baseR = 0.05 + 0.30 * t, baseY = 0.45 * (1 - t) - 0.05;
+      const sdv = R();
+      const cr = [0], cy = [0]; let r = 0, y = 0; const ds = L / SV;
+      for (let i = 1; i <= SV; i++) {
+        const v = (i - 0.5) / SV;
+        const a = a0 + bend * Math.pow(v, 1.4) - curl * smooth(0.7, 1, v);
+        r += Math.sin(a) * ds; y += Math.cos(a) * ds; cr.push(r); cy.push(y);
+      }
+      const ca = Math.cos(az), sa = Math.sin(az);
+      for (let i = 0; i <= SV; i++) {
+        const v = i / SV, w = W * Math.pow(Math.sin(Math.PI * (0.04 + 0.92 * v)), 0.55);
+        for (let jj = 0; jj <= SU; jj++) {
+          const u = -1 + 2 * jj / SU, x0 = u * w, rel = x0 / W;
+          const cupA = cup * rel * rel * W * (0.25 + 0.75 * Math.sin(Math.PI * Math.min(1, v * 0.95)));
+          const s = smooth(0.5, 1, v);
+          const yo = 0.4 * cupA + ruf * W * 0.18 * s * Math.sin(u * 6.5 + sdv * 9 + v * 3);
+          const ro = -cupA + ruf * W * 0.14 * s * Math.cos(u * 4.7 + sdv * 7);
+          const lr = cr[i] + baseR + ro, ly = cy[i] + baseY + yo, lz = x0;
+          pos.push(lr * ca + lz * sa, ly, -lr * sa + lz * ca);
+          uvs.push((u + 1) / 2, v); lay.push(t); sd.push(sdv);
+        }
+      }
+      for (let i = 0; i < SV; i++) for (let jj = 0; jj < SU; jj++) {
+        const a = vb + i * (SU + 1) + jj, b = a + 1, c = a + SU + 1, d = c + 1;
+        idx.push(a, c, b, b, c, d);
+      }
+      vb += (SV + 1) * (SU + 1);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  g.setAttribute('aLayer', new THREE.Float32BufferAttribute(lay, 1));
+  g.setAttribute('aSeed', new THREE.Float32BufferAttribute(sd, 1));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
+}
+
+function petalMaterial(mirror) {
+  return new THREE.ShaderMaterial({
+    side: THREE.DoubleSide,
+    uniforms: { uTime: U.uTime, uPulse: U.uPulse, uMirror: { value: mirror ? 1 : 0 } },
+    vertexShader: /* glsl */`
+      attribute float aLayer; attribute float aSeed;
+      uniform float uTime, uPulse, uMirror;
+      varying vec2 vUv; varying float vLayer, vSeed, vFade; varying vec3 vN, vV;
+      ${REFLECT}
+      void main(){
+        vec3 p = position;
+        float br = 0.5 + 0.5*sin(uTime*1.1);
+        float open = 1.0 + 0.035*br*(0.4+aLayer) + 0.14*uPulse*(0.4+aLayer);
+        p.xz *= open; p.y *= 1.0 + 0.02*br + 0.05*uPulse;
+        p += normal * sin(uTime*1.6 + aSeed*40.0 + uv.y*4.0) * 0.028 * uv.y * (0.4+aLayer);
+        vec4 wp = modelMatrix * vec4(p, 1.0);
+        wp = reflectWorld(wp, uMirror, uTime, vFade);
+        vN = normalize(mat3(modelMatrix) * normal);
+        vV = normalize(cameraPosition - wp.xyz);
+        vUv = uv; vLayer = aLayer; vSeed = aSeed;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }`,
+    fragmentShader: /* glsl */`
+      uniform float uTime, uPulse;
+      varying vec2 vUv; varying float vLayer, vSeed, vFade; varying vec3 vN, vV;
+      void main(){
+        vec3 N = normalize(vN), V = normalize(vV);
+        float facing = abs(dot(N, V));
+        float fres = pow(1.0 - facing, 2.2);
+        float across = min(vUv.x, 1.0 - vUv.x);
+        float edge = 1.0 - smoothstep(0.0, 0.16, across);                  // glassy bright rim
+        float veinPh = (vUv.x - 0.5)*(22.0 + 16.0*vUv.y) + sin(vUv.y*7.0 + vSeed*12.0)*0.5;
+        float vein = smoothstep(0.86, 1.0, abs(sin(veinPh))) * smoothstep(0.04, 0.8, vUv.y) * 0.5;
+        vec3 gold = vec3(1.0, 0.76, 0.36), cream = vec3(1.0, 0.95, 0.86), ice = vec3(0.66, 0.92, 1.0);
+        float h = clamp(vLayer*0.7 + vUv.y*0.45, 0.0, 1.0);
+        vec3 c = mix(gold, cream, smoothstep(0.05, 0.55, h));
+        c = mix(c, ice, smoothstep(0.55, 1.0, h) * 0.55);
+        float ao = mix(0.5, 1.0, smoothstep(0.0, 0.45, vUv.y));
+        vec3 col = c * (0.42 + 0.58*facing) * ao * 0.95;
+        col += gold * pow(1.0 - vUv.y, 2.5) * (1.0 - vLayer*0.55) * 1.1;   // warm glow from the heart of the flower
+        col += ice * fres * 1.25;
+        col += vec3(1.0, 0.96, 0.88) * edge * (0.25 + 0.75*vUv.y) * 0.9;
+        col += vec3(1.0, 0.9, 0.75) * vein * 0.45;
+        col *= 1.0 + uPulse*0.9;
+        col *= vFade;
+        gl_FragColor = vec4(col, 1.0);
+      }`,
+  });
+}
+
+function stemMaterial(mirror) {
+  return new THREE.ShaderMaterial({
+    uniforms: { uTime: U.uTime, uMirror: { value: mirror ? 1 : 0 } },
+    vertexShader: /* glsl */`
+      uniform float uTime, uMirror; varying vec3 vN, vV; varying float vFade, vK;
+      ${REFLECT}
+      void main(){
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        wp = reflectWorld(wp, uMirror, uTime, vFade);
+        vN = normalize(mat3(modelMatrix) * normal); vV = normalize(cameraPosition - wp.xyz); vK = uv.x;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }`,
+    fragmentShader: /* glsl */`
+      varying vec3 vN, vV; varying float vFade, vK;
+      void main(){
+        float facing = abs(dot(normalize(vN), normalize(vV)));
+        vec3 col = vec3(0.45, 0.7, 0.68) * (0.25 + 0.45*facing) + vec3(0.6, 0.92, 1.0) * pow(1.0 - facing, 2.0) * 0.9;
+        col += vec3(1.0, 0.8, 0.5) * smoothstep(0.7, 1.0, vK) * 0.3;
+        gl_FragColor = vec4(col * vFade, 1.0);
+      }`,
+  });
+}
+
+/* glowing filaments: golden stamens in the heart, icy tendrils rising out of the water */
+function lineGeometry(strands) {
+  const P = [], C = [], S = [];
+  for (const st of strands) {
+    const n = st.pts.length;
+    for (let i = 0; i < n - 1; i++) for (const k of [i, i + 1]) {
+      const p = st.pts[k], s = k / (n - 1), c = st.col(s);
+      P.push(p.x, p.y, p.z); C.push(c[0], c[1], c[2]); S.push(s, st.seed);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
+  g.setAttribute('aCol', new THREE.Float32BufferAttribute(C, 3));
+  g.setAttribute('aSw', new THREE.Float32BufferAttribute(S, 2));
+  return g;
+}
+function lineMaterial(mirror, amp, bright) {
+  return new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    uniforms: { uTime: U.uTime, uMirror: { value: mirror ? 1 : 0 }, uAmp: { value: amp }, uBright: { value: bright } },
+    vertexShader: /* glsl */`
+      attribute vec3 aCol; attribute vec2 aSw;
+      uniform float uTime, uMirror, uAmp, uBright; varying vec3 vC;
+      ${REFLECT}
+      void main(){
+        vec3 p = position; float s = aSw.x;
+        p.x += sin(uTime*0.9 + aSw.y*6.28 + s*3.0) * uAmp * s;
+        p.z += cos(uTime*0.7 + aSw.y*9.0 + s*2.5) * uAmp * s;
+        vec4 wp = modelMatrix * vec4(p, 1.0); float fade;
+        wp = reflectWorld(wp, uMirror, uTime, fade);
+        vC = aCol * uBright * fade;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }`,
+    fragmentShader: /* glsl */`varying vec3 vC; void main(){ gl_FragColor = vec4(vC, 1.0); }`,
+  });
+}
+
+function glowTexture() {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const x = c.getContext('2d'), g = x.createRadialGradient(64, 64, 0, 64, 64, 64);
+  g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(0.25, 'rgba(255,255,255,.45)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+  x.fillStyle = g; x.fillRect(0, 0, 128, 128);
+  return new THREE.CanvasTexture(c);
+}
+
+/* ------------------------------------------------------------------ assemble the flower (twice: real + reflection) */
+const petalGeo = buildPetalGeometry();
+const glowTex = glowTexture();
+
+const stamenStrands = (() => {
+  const R = rngFn(5), out = [];
+  for (let i = 0; i < 260; i++) {
+    const a = R() * Math.PI * 2, rb = 0.04 + R() * 0.28, y0 = 0.25 + R() * 0.2, hh = 0.45 + R() * 0.7, lean = 0.1 + R() * 0.35;
+    const dx = Math.cos(a), dz = Math.sin(a), pts = [];
+    for (let s = 0; s <= 6; s++) { const t = s / 6; pts.push(new THREE.Vector3(dx * (rb + lean * Math.pow(t, 1.5)), y0 + hh * t, dz * (rb + lean * Math.pow(t, 1.5)))); }
+    out.push({ pts, seed: R(), col: (s) => [1.0, 0.72 + 0.25 * s, 0.35 + 0.5 * s].map((v) => v * (0.5 + 0.5 * s)) });
+  }
+  return out;
+})();
+const stamenGeo = lineGeometry(stamenStrands);
+
+const tendrilStrands = (() => {
+  const R = rngFn(9), out = [];
+  for (let i = 0; i < 80; i++) {
+    const a = R() * Math.PI * 2, rb = Math.pow(R(), 0.7) * 0.55, h = 1.0 + R() * 1.9, drift = 0.15 + R() * 0.55, curl = (R() - 0.5) * 0.4;
+    const bx = Math.cos(a) * rb, bz = Math.sin(a) * rb, pts = [];
+    for (let s = 0; s <= 20; s++) {
+      const t = s / 20;
+      pts.push(new THREE.Vector3(bx + Math.cos(a) * drift * Math.pow(t, 1.6) + curl * t * t, h * t, bz + Math.sin(a) * drift * Math.pow(t, 1.6)));
+    }
+    out.push({ pts, seed: R(), col: (s) => [0.15 + 0.55 * s, 0.6 + 0.3 * s, 0.85].map((v) => v * (0.9 - 0.55 * s)) });
+  }
+  return out;
+})();
+const tendrilGeo = lineGeometry(tendrilStrands);
+
+function makeFlower(mirror) {
+  const root = new THREE.Group();
+  const head = new THREE.Group();
+  head.position.set(0, STEM_H, 0); head.rotation.set(0.10, 0, -0.22);
+  root.add(head);
+  head.add(new THREE.Mesh(petalGeo, petalMaterial(mirror)));
+
+  const st = new THREE.LineSegments(stamenGeo, lineMaterial(mirror, 0.03, 1.5));
+  st.renderOrder = mirror ? 1 : 3; head.add(st);
+
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color: 0xffcf80, blending: THREE.AdditiveBlending, transparent: true, depthWrite: false, opacity: mirror ? 0.25 : 0.55 }));
+  sprite.scale.set(3.4, 3.4, 1); sprite.position.set(0, 0.55, 0); sprite.renderOrder = mirror ? 1 : 3; head.add(sprite);
+
+  head.updateMatrix();
+  const base = new THREE.Vector3(0, -0.05, 0).applyMatrix4(head.matrix);
+  const curve = new THREE.CatmullRomCurve3([new THREE.Vector3(0.0, -0.25, 0), new THREE.Vector3(0.0, 0.0, 0), new THREE.Vector3(base.x * 0.35 + 0.04, base.y * 0.4, 0.03), new THREE.Vector3(base.x * 0.75, base.y * 0.75, 0), base]);
+  root.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 28, 0.05, 8), stemMaterial(mirror)));
+
+  const td = new THREE.LineSegments(tendrilGeo, lineMaterial(mirror, 0.12, 0.95));
+  td.renderOrder = mirror ? 1 : 3; root.add(td);
+
+  if (mirror) root.scale.y = -1;
+  return { root, head, sprite };
+}
+
+const real = makeFlower(false);
+const mirrorF = makeFlower(true);
+scene.add(real.root, mirrorF.root);
+scene.updateMatrixWorld(true);
+
+/* ------------------------------------------------------------------ the water */
+const ripples = Array.from({ length: 6 }, () => new THREE.Vector3(0, 0, -1000));
+let ripI = 0;
+const addRipple = (x, z, t) => { ripples[ripI].set(x, z, t); ripI = (ripI + 1) % ripples.length; };
+const water = new THREE.Mesh(new THREE.PlaneGeometry(90, 90), new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false,
+  uniforms: { uTime: U.uTime, uRip: { value: ripples } },
+  vertexShader: /* glsl */`varying vec3 vW; void main(){ vec4 wp = modelMatrix*vec4(position,1.0); vW = wp.xyz; gl_Position = projectionMatrix*viewMatrix*wp; }`,
+  fragmentShader: /* glsl */`
+    uniform float uTime; uniform vec3 uRip[6]; varying vec3 vW;
+    float sq(float x){ return x*x; }
+    void main(){
+      vec2 xz = vW.xz; float d = length(xz), t = uTime;
+      vec3 col = vec3(0.004, 0.014, 0.024);
+      float bands = sin(xz.y*16.0 + sin(xz.x*1.6 + t*0.5)*1.9 + t*0.7);
+      col += vec3(0.55, 0.85, 1.0) * smoothstep(0.93, 1.0, bands) * 0.10 * exp(-d*0.22);
+      col += vec3(0.55, 0.45, 0.30) * exp(-d*d*0.35) * 0.10;
+      float a = 0.62;
+      for (int i = 0; i < 6; i++){
+        float age = t - uRip[i].z;
+        if (age > 0.0 && age < 6.0){
+          float r = distance(xz, uRip[i].xy), front = age*3.2;
+          float w = exp(-sq((r - front)/0.55)) * exp(-age*0.75);
+          col += vec3(0.45, 0.85, 1.0) * max(sin((r - front)*13.0), 0.0) * w * 0.9;
+          a += w*0.1;
+        }
+      }
+      a = mix(a, 1.0, smoothstep(10.0, 24.0, d));
+      gl_FragColor = vec4(col, a);
+    }`,
+}));
+water.rotation.x = -Math.PI / 2; water.renderOrder = 2;
+scene.add(water);
+
+/* ------------------------------------------------------------------ floating light (motes) */
+function moteMaterial(size) {
+  return new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    uniforms: { uTime: U.uTime, uPx: PX, uSize: { value: size } },
+    vertexShader: /* glsl */`
+      attribute vec3 aCol; attribute vec4 aLife;     // life0, speed, rise, sway
+      uniform float uTime, uPx, uSize; varying vec3 vC;
+      void main(){
+        float life = fract(aLife.x + uTime*aLife.y);
+        float ph = sin(3.14159265*life);
+        vec3 p = position + vec3(sin(uTime*1.3 + aLife.w)*0.10, life*aLife.z, cos(uTime*1.1 + aLife.w*1.7)*0.10);
+        vec4 mv = viewMatrix * vec4(p, 1.0);
+        gl_Position = projectionMatrix * mv;
+        vC = aCol * ph * 1.1;
+        gl_PointSize = max(1.5, uSize * uPx / -mv.z);
+      }`,
+    fragmentShader: /* glsl */`varying vec3 vC; void main(){ float a = smoothstep(1.0, 0.0, length(gl_PointCoord - 0.5)*2.0); gl_FragColor = vec4(vC*a*a, 1.0); }`,
+  });
+}
+function moteGeometry(positions, colors, lives) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  g.setAttribute('aCol', new THREE.Float32BufferAttribute(colors, 3));
+  g.setAttribute('aLife', new THREE.Float32BufferAttribute(lives, 4));
+  return g;
+}
+{
+  const R = rngFn(77), P = [], C = [], L = [];
+  const v = new THREE.Vector3(), pa = petalGeo.attributes.position, ua = petalGeo.attributes.uv, N = 3200;
+  for (let n = 0; n < N; n++) {
+    let i; do { i = Math.floor(R() * pa.count); } while (ua.getY(i) < 0.35);
+    v.fromBufferAttribute(pa, i).applyMatrix4(real.head.matrixWorld);
+    P.push(v.x, v.y, v.z);
+    const k = R(), c = k < 0.6 ? [1.0, 0.9, 0.72] : [0.7, 0.93, 1.0];
+    C.push(c[0], c[1], c[2]);
+    L.push(R(), 0.09 + R() * 0.2, 0.5 + R() * 2.0, R() * 6.28);
+  }
+  const motes = new THREE.Points(moteGeometry(P, C, L), moteMaterial(0.045));
+  motes.frustumCulled = false; motes.renderOrder = 3; scene.add(motes);
+
+  const P2 = [], C2 = [], L2 = [];                      // icy splash around the stem
+  for (let n = 0; n < 320; n++) {
+    const a = R() * 6.28, r = 0.12 + Math.pow(R(), 0.8) * 1.0;
+    P2.push(Math.cos(a) * r, 0.02 + R() * 0.2, Math.sin(a) * r); C2.push(0.65, 0.95, 1.0);
+    L2.push(R(), 0.15 + R() * 0.35, 0.25 + R() * 0.7, R() * 6.28);
+  }
+  const splash = new THREE.Points(moteGeometry(P2, C2, L2), moteMaterial(0.035));
+  splash.frustumCulled = false; splash.renderOrder = 3; scene.add(splash);
+
+  const P3 = [], C3 = [], L3 = [];                      // faint stars
+  for (let n = 0; n < 220; n++) {
+    const a = R() * 6.28, el = 0.12 + R() * 1.1, rr = 38;
+    P3.push(Math.cos(a) * Math.cos(el) * rr, 3 + Math.sin(el) * rr * 0.8, Math.sin(a) * Math.cos(el) * rr); C3.push(0.55, 0.65, 0.9);
+    L3.push(R(), 0.03 + R() * 0.08, 0, 0);
+  }
+  const stars = new THREE.Points(moteGeometry(P3, C3, L3), moteMaterial(0.16));
+  stars.frustumCulled = false; stars.renderOrder = 3; scene.add(stars);
+}
+
+/* ------------------------------------------------------------------ "Happy Birthday Baby", written in the air with the flower's own petals and light */
+const textU = { uStart: { value: 1e9 }, uVis: { value: 1 }, uYaw: { value: 0 }, uCenter: { value: new THREE.Vector3(0, 6, 0) } };
+const FLIGHT = /* glsl */`
+  attribute vec3 aStart; attribute vec4 aT;       // delay, duration, seed, size
+  uniform float uTime, uStart, uVis, uYaw; uniform vec3 uCenter;
+  vec3 bez(vec3 a, vec3 b, vec3 c, float t){ return mix(mix(a,b,t), mix(b,c,t), t); }
+  vec3 flightPos(vec3 target, out float p, out float arrived, out float live){
+    vec3 tg = target - uCenter; float cy = cos(uYaw), sy = sin(uYaw);
+    tg = vec3(cy*tg.x + sy*tg.z, tg.y, -sy*tg.x + cy*tg.z) + uCenter;        // the writing always turns to face you
+    float since = uTime - uStart - aT.x;
+    live = uVis * step(0.0, since);
+    p = clamp(since / aT.y, 0.0, 1.0);
+    float e = p*p*(3.0 - 2.0*p);
+    vec3 ctrl = (aStart + tg)*0.5 + vec3(sin(aT.z*50.0)*2.0, 1.5 + cos(aT.z*31.0), cos(aT.z*47.0)*2.0);
+    vec3 pos = bez(aStart, ctrl, tg, e);
+    arrived = smoothstep(0.85, 1.0, p);
+    pos += arrived * vec3(sin(uTime*1.4 + aT.z*30.0), cos(uTime*1.1 + aT.z*20.0)*0.6, sin(uTime*0.9 + aT.z*10.0)) * 0.02;
+    return pos;
+  }`;
+
+const textMoteMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  uniforms: { uTime: U.uTime, uPx: PX, uSize: { value: 0.05 }, uStart: textU.uStart, uVis: textU.uVis, uYaw: textU.uYaw, uCenter: textU.uCenter },
+  vertexShader: /* glsl */`${FLIGHT}
+    uniform float uPx, uSize; varying vec3 vC;
+    void main(){
+      float p, arrived, live; vec3 pos = flightPos(position, p, arrived, live);
+      float tw = 0.65 + 0.35*sin(uTime*3.0 + aT.z*80.0);
+      vec3 base = mix(vec3(0.95, 0.85, 0.6), vec3(0.75, 0.95, 1.0), fract(aT.z*7.0));
+      vC = base * (arrived*tw*1.3 + (1.0 - arrived)*1.1) * live;
+      vec4 mv = viewMatrix * vec4(pos, 1.0);
+      gl_Position = projectionMatrix * mv;
+      gl_PointSize = max(1.5, aT.w * uSize * uPx / -mv.z);
+    }`,
+  fragmentShader: /* glsl */`varying vec3 vC; void main(){ float a = smoothstep(1.0, 0.0, length(gl_PointCoord - 0.5)*2.0); gl_FragColor = vec4(vC*a*a, 1.0); }`,
+});
+
+const textPetalMat = new THREE.ShaderMaterial({
+  side: THREE.DoubleSide,
+  uniforms: { uTime: U.uTime, uStart: textU.uStart, uVis: textU.uVis, uYaw: textU.uYaw, uCenter: textU.uCenter },
+  vertexShader: /* glsl */`${FLIGHT}
+    attribute vec3 aTarget; varying vec2 vUv; varying float vSeed, vLive;
+    void main(){
+      float p, arrived, live; vec3 pos = flightPos(aTarget, p, arrived, live);
+      vec3 toCam = normalize(cameraPosition - pos);
+      float roll = aT.z*6.28318 + (1.0 - arrived) * uTime * 3.0 * (0.5 + fract(aT.z*13.0));
+      vec3 right = normalize(cross(vec3(0.0, 1.0, 0.0), toCam));
+      vec3 up = cross(toCam, right);
+      vec3 r2 = right*cos(roll) + up*sin(roll), u2 = -right*sin(roll) + up*cos(roll);
+      float sc = aT.w * (0.6 + 0.4*smoothstep(0.0, 0.2, p)) * live;
+      vec3 wpos = pos + (r2*position.x + u2*(position.y - 0.45) + toCam*position.z) * sc;
+      vUv = uv; vSeed = aT.z; vLive = live;
+      gl_Position = projectionMatrix * viewMatrix * vec4(wpos, 1.0);
+    }`,
+  fragmentShader: /* glsl */`
+    uniform float uTime; varying vec2 vUv; varying float vSeed, vLive;
+    void main(){
+      float across = min(vUv.x, 1.0 - vUv.x);
+      float edge = 1.0 - smoothstep(0.0, 0.2, across);
+      vec3 c = mix(vec3(1.0, 0.78, 0.4), vec3(1.0, 0.96, 0.88), smoothstep(0.0, 0.5, vUv.y));
+      c = mix(c, vec3(0.7, 0.94, 1.0), smoothstep(0.6, 1.0, vUv.y) * 0.5 * fract(vSeed*5.0));
+      float tw = 0.8 + 0.2*sin(uTime*2.5 + vSeed*40.0);
+      gl_FragColor = vec4(c * (0.85 + 0.4*edge) * tw * 1.15 * vLive, 1.0);
+    }`,
+});
+
+// a small curved petal: x across (-0.5..0.5), y along (0..1), z = cup
+const miniPetal = (() => {
+  const g = new THREE.PlaneGeometry(1, 1, 3, 5), p = g.attributes.position, u = g.attributes.uv;
+  for (let i = 0; i < p.count; i++) {
+    const v = u.getY(i), x = (u.getX(i) - 0.5), w = 0.62 * Math.pow(Math.sin(Math.PI * (0.05 + 0.9 * v)), 0.55);
+    p.setXYZ(i, x * 2 * w * 0.5 * 1.6, v, 0.22 * x * x * 4 * 0.35 + 0.08 * v * v);
+  }
+  g.computeVertexNormals();
+  return g;
+})();
+
+let textGroup = null, textLayout = null;
+let textCenterY = 6;
+
+function layoutFor(portrait) {
+  return portrait
+    ? { lines: ['Happy', 'Birthday', 'Baby'], width: 4.4, key: 'p' }
+    : { lines: ['Happy Birthday', 'Baby'], width: 7.4, key: 'l' };
+}
+
+async function buildText(layout) {
+  try { await Promise.race([document.fonts.load('200px "Great Vibes"', 'Happy Birthday Baby'), new Promise((r) => setTimeout(r, 2500))]); } catch (e) { /* use the fallback script font */ }
+  if (textGroup) { scene.remove(textGroup); textGroup.traverse((o) => { if (o.geometry && o.geometry !== miniPetal) o.geometry.dispose(); }); textGroup = null; }
+  textLayout = layout;
+
+  const FONT = '"Great Vibes","Snell Roundhand","Apple Chancery","Brush Script MT","Segoe Script",cursive';
+  const Wc = 1600, TARGET = 1400;
+  const probe = document.createElement('canvas').getContext('2d');
+  probe.font = `100px ${FONT}`;
+  const widest = Math.max(...layout.lines.map((s) => probe.measureText(s).width));
+  const fs = Math.min(420, TARGET / widest * 100);
+  const lineH = fs * 1.12, Hc = Math.ceil(layout.lines.length * lineH + fs * 0.5);
+  const cv = document.createElement('canvas'); cv.width = Wc; cv.height = Hc;
+  const cx = cv.getContext('2d', { willReadFrequently: true });
+  cx.font = `${fs}px ${FONT}`; cx.textAlign = 'center'; cx.textBaseline = 'middle';
+  cx.fillStyle = '#fff'; cx.strokeStyle = '#fff'; cx.lineWidth = fs * 0.03; cx.lineJoin = 'round';
+  layout.lines.forEach((s, i) => { const y = (i + 0.5) * lineH + fs * 0.25; cx.strokeText(s, Wc / 2, y); cx.fillText(s, Wc / 2, y); });
+  const img = cx.getImageData(0, 0, Wc, Hc).data;
+
+  const scale = layout.width / TARGET;                 // world units per canvas pixel
+  const textH = Hc * scale, bottom = 4.7;
+  textCenterY = bottom + textH / 2;
+  textU.uCenter.value.set(0, textCenterY, 0);
+
+  const cand = [];
+  for (let y = 0; y < Hc; y += 2) for (let x = 0; x < Wc; x += 2) if (img[(y * Wc + x) * 4 + 3] > 140) cand.push(x, y);
+  const nCand = cand.length / 2;
+  const R = rngFn(2024);
+  const world = (px, py) => [(px - Wc / 2) * scale, textCenterY - (py - Hc / 2) * scale, 0];
+  const lineOf = (py) => Math.min(layout.lines.length - 1, Math.floor((py - fs * 0.25) / lineH));
+
+  // where the writing flies from: the petals of the real flower
+  const pa = petalGeo.attributes.position, ua = petalGeo.attributes.uv, tmp = new THREE.Vector3();
+  const startPoint = () => { let i; do { i = Math.floor(R() * pa.count); } while (ua.getY(i) < 0.3);
+    return tmp.fromBufferAttribute(pa, i).applyMatrix4(real.head.matrixWorld).toArray(); };
+  const timing = (px, py) => { const line = Math.max(0, lineOf(py)), fx = px / Wc;
+    return [line * 1.8 + fx * 1.6 + R() * 0.15, 1.3 + R() * 0.9]; };
+
+  // 1) light motes
+  const M = Math.min(3400, nCand);
+  const mT = new Float32Array(M * 3), mS = new Float32Array(M * 3), mA = new Float32Array(M * 4);
+  for (let n = 0; n < M; n++) {
+    const k = Math.floor(R() * nCand), px = cand[k * 2] + (R() - 0.5) * 2, py = cand[k * 2 + 1] + (R() - 0.5) * 2;
+    mT.set(world(px, py), n * 3); mS.set(startPoint(), n * 3);
+    const [d, du] = timing(px, py); mA.set([d, du, R(), 0.6 + R() * 0.9], n * 4);
+  }
+  const mg = new THREE.BufferGeometry();
+  mg.setAttribute('position', new THREE.BufferAttribute(mT, 3));
+  mg.setAttribute('aStart', new THREE.BufferAttribute(mS, 3));
+  mg.setAttribute('aT', new THREE.BufferAttribute(mA, 4));
+  const motes = new THREE.Points(mg, textMoteMat); motes.frustumCulled = false; motes.renderOrder = 3;
+
+  // 2) little petals, one per grid cell along the strokes
+  const cell = fs * 0.052, seen = new Set(), order = [];
+  for (let n = 0; n < nCand; n++) order.push(n);
+  for (let n = order.length - 1; n > 0; n--) { const j = Math.floor(R() * (n + 1)); [order[n], order[j]] = [order[j], order[n]]; }
+  const picks = [];
+  for (const k of order) {
+    const key = Math.floor(cand[k * 2] / cell) + ',' + Math.floor(cand[k * 2 + 1] / cell);
+    if (seen.has(key)) continue; seen.add(key); picks.push(k); if (picks.length >= 560) break;
+  }
+  const stroke = fs * 0.09 * scale, petalSize = Math.min(0.2, Math.max(0.12, stroke * 1.9));
+  const pg = new THREE.InstancedBufferGeometry();
+  pg.index = miniPetal.index;
+  pg.setAttribute('position', miniPetal.attributes.position);
+  pg.setAttribute('uv', miniPetal.attributes.uv);
+  const n2 = picks.length, pT = new Float32Array(n2 * 3), pS = new Float32Array(n2 * 3), pA = new Float32Array(n2 * 4);
+  picks.forEach((k, n) => {
+    const px = cand[k * 2], py = cand[k * 2 + 1];
+    pT.set(world(px, py), n * 3); pS.set(startPoint(), n * 3);
+    const [d, du] = timing(px, py); pA.set([d, du, R(), petalSize * (0.8 + R() * 0.45)], n * 4);
+  });
+  pg.setAttribute('aTarget', new THREE.InstancedBufferAttribute(pT, 3));
+  pg.setAttribute('aStart', new THREE.InstancedBufferAttribute(pS, 3));
+  pg.setAttribute('aT', new THREE.InstancedBufferAttribute(pA, 4));
+  pg.instanceCount = n2;
+  const petals = new THREE.Mesh(pg, textPetalMat); petals.frustumCulled = false;
+
+  textGroup = new THREE.Group(); textGroup.add(petals, motes); scene.add(textGroup);
+  return { textH, textBottom: bottom };
+}
+
+/* ------------------------------------------------------------------ camera framing */
+let fitInfo = null;
+function fitCamera(layout, info, resetPosition) {
+  const aspect = innerWidth / innerHeight;
+  const top = info.textBottom + info.textH, bottom = -1.7;
+  const H = top - bottom + 0.9, W = layout.width + 1.8;
+  const d = Math.max(H / (2 * tanHalf), W / (aspect * 2 * tanHalf));
+  const ty = (top + bottom) / 2 - 0.2;
+  controls.target.set(0, ty, 0);
+  if (resetPosition) camera.position.set(0.001, Math.max(1.6, ty - 1.2), d);
+  controls.maxDistance = Math.max(34, d * 1.5);
+  controls.update();
+}
+
+/* ------------------------------------------------------------------ interaction */
+const raycaster = new THREE.Raycaster(), plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), hit = new THREE.Vector3(), ndc = new THREE.Vector2();
+let down = null, lastTouch = 0;
+renderer.domElement.addEventListener('pointerdown', (e) => { down = { x: e.clientX, y: e.clientY, t: performance.now() }; hideHint(); lastTouch = performance.now(); });
+renderer.domElement.addEventListener('pointerup', (e) => {
+  if (!down) return;
+  const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y), dur = performance.now() - down.t; down = null;
+  if (moved < 8 && dur < 450) {
+    ndc.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+    raycaster.setFromCamera(ndc, camera);
+    if (raycaster.ray.intersectPlane(plane, hit) && hit.length() < 16) addRipple(hit.x, hit.z, U.uTime.value);
+    addRipple(0, 0, U.uTime.value);                    // the flower always answers with a ripple at its base
+    U.uPulse.value = 1;
+  }
+});
+controls.addEventListener('start', () => { controls.autoRotate = false; lastTouch = performance.now(); hideHint(); });
+controls.addEventListener('end', () => { lastTouch = performance.now(); });
+
+const hint = $('hint'); const hideHint = () => { hint.style.opacity = 0; }; setTimeout(hideHint, 9000);
+
+let replaying = false;
+$('again').addEventListener('click', () => { replaying = true; });
+
+/* ------------------------------------------------------------------ resize, performance governor, main loop */
+function onResize() {
+  renderer.setPixelRatio(pixelRatio); renderer.setSize(innerWidth, innerHeight);
+  composer.setPixelRatio(pixelRatio); composer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); updatePx();
+}
+let resizeTimer = 0;
+addEventListener('resize', () => {
+  onResize();
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(async () => {
+    const layout = layoutFor(innerWidth / innerHeight < 0.85);
+    if (!textLayout || layout.key !== textLayout.key) {
+      const info = await buildText(layout); fitInfo = info; fitCamera(layout, info, true);
+      textU.uStart.value = U.uTime.value - 100;           // already written
+    }
+  }, 250);
+});
+updatePx();
+
+let frames = 0, fpsT = performance.now(), tNow = 0, last = performance.now(), yaw = 0;
+function animate() {
+  requestAnimationFrame(animate);
+  const nowMs = performance.now(), dt = Math.min((nowMs - last) / 1000, 0.05); last = nowMs;
+  tNow += dt; U.uTime.value = tNow;
+  U.uPulse.value = Math.max(0, U.uPulse.value - dt * 0.9);
+  const breath = 0.5 + 0.5 * Math.sin(tNow * 1.1);
+  real.sprite.material.opacity = 0.5 + 0.2 * breath + 0.5 * U.uPulse.value;
+  mirrorF.sprite.material.opacity = 0.22 + 0.1 * breath + 0.2 * U.uPulse.value;
+
+  // let autorotate resume once you stop touching it
+  if (!controls.autoRotate && performance.now() - lastTouch > 7000) controls.autoRotate = true;
+
+  // keep the camera above the water
+  const dist = camera.position.distanceTo(controls.target);
+  controls.maxPolarAngle = Math.min(Math.PI * 0.62, Math.acos(THREE.MathUtils.clamp((0.45 - controls.target.y) / dist, -1, 1)));
+  controls.update();
+
+  // the writing turns to face the camera
+  const want = Math.atan2(camera.position.x, camera.position.z);
+  let diff = want - yaw; diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+  yaw += diff * Math.min(1, dt * 3.0); textU.uYaw.value = yaw;
+
+  // "write again": fade the words out, then send them flying from the flower once more
+  if (replaying) { textU.uVis.value -= dt / 0.7; if (textU.uVis.value <= 0) { textU.uVis.value = 1; textU.uStart.value = tNow + 0.25; replaying = false; } }
+
+  composer.render();
+
+  // if the device is struggling, lower the resolution a little
+  frames++;
+  if (frames >= 90) {
+    const fps = frames * 1000 / (performance.now() - fpsT); frames = 0; fpsT = performance.now();
+    if (fps < 40 && pixelRatio > 0.8) { pixelRatio = Math.max(0.75, pixelRatio - 0.25); onResize(); }
+  }
+}
+
+(async function init() {
+  const layout = layoutFor(innerWidth / innerHeight < 0.85);
+  const info = await buildText(layout);
+  fitInfo = info; fitCamera(layout, info, true);
+  textU.uStart.value = 2.5;                            // the writing begins a moment after the page opens
+  last = performance.now(); animate();
+})().catch((e) => { console.error(e); fail('Something went wrong while loading this scene. Please refresh.'); });
+</script>
+</body></html>
